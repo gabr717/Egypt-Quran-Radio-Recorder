@@ -8,39 +8,146 @@ on:
         required: true
         type: string
       duration:
-        description: 'مدة التسجيل (ساعات:دقائق:ثواني - مثال: 00:30:00)'
+        description: 'مدة التسجيل الكلية (ساعات:دقائق:ثواني - مثال: 07:30:00)'
         required: true
         default: '00:30:00'
+        type: string
+      max_segment_minutes:
+        description: 'أقصى مدة للجزء الواحد بالدقايق (افتراضي 340 — سيبها زي ما هي)'
+        required: false
+        default: '340'
         type: string
 
 permissions:
   contents: write
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.split.outputs.matrix }}
+      parts: ${{ steps.split.outputs.parts }}
+    steps:
+      - name: Split duration into segments
+        id: split
+        env:
+          DURATION: ${{ github.event.inputs.duration }}
+          MAX_SEGMENT_MINUTES: ${{ github.event.inputs.max_segment_minutes }}
+        run: |
+          set -euo pipefail
+
+          num() {
+            local v="${1//[!0-9]/}"
+            if [ -z "$v" ]; then v=0; fi
+            echo $((10#$v))
+          }
+
+          DUR="${DURATION:-00:30:00}"
+          MAX_RAW="${MAX_SEGMENT_MINUTES:-340}"
+          MAX="$(num "$MAX_RAW")"
+          if [ "$MAX" -lt 1 ]; then MAX=340; fi
+          # Never plan a segment longer than 350 minutes: the hard job limit is 360.
+          if [ "$MAX" -gt 350 ]; then MAX=350; fi
+
+          IFS=: read -r -a F <<< "$DUR"
+          TOTAL=0
+          if [ "${#F[@]}" -eq 3 ]; then
+            TOTAL=$(( $(num "${F[0]}") * 3600 + $(num "${F[1]}") * 60 + $(num "${F[2]}") ))
+          elif [ "${#F[@]}" -eq 2 ]; then
+            TOTAL=$(( $(num "${F[0]}") * 3600 + $(num "${F[1]}") * 60 ))
+          elif [ "${#F[@]}" -eq 1 ]; then
+            TOTAL=$(num "${F[0]}")
+          fi
+
+          MAXS=$(( MAX * 60 ))
+          N=$(( (TOTAL + MAXS - 1) / MAXS ))
+          if [ "$N" -lt 1 ]; then N=1; fi
+          BASE=$(( TOTAL / N ))
+          REM=$(( TOTAL % N ))
+
+          JSON='{"include":['
+          i=1
+          while [ "$i" -le "$N" ]; do
+            D=$BASE
+            if [ "$i" -le "$REM" ]; then D=$(( D + 1 )); fi
+            printf -v HH '%02d' $(( D / 3600 ))
+            printf -v MM '%02d' $(( (D % 3600) / 60 ))
+            printf -v SS '%02d' $(( D % 60 ))
+            if [ "$i" -gt 1 ]; then JSON="${JSON},"; fi
+            JSON="${JSON}{\"index\":${i},\"duration\":\"${HH}:${MM}:${SS}\"}"
+            i=$(( i + 1 ))
+          done
+          JSON="${JSON}]}"
+
+          echo "matrix=$JSON" >> "$GITHUB_OUTPUT"
+          echo "parts=$N" >> "$GITHUB_OUTPUT"
+          echo "total_seconds=$TOTAL" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Record Radio Stream"
+            echo ""
+            echo "- Total duration: ${TOTAL} s"
+            echo "- Segments: ${N} (max ${MAX} min each)"
+            echo "- Plan: ${JSON}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
   record:
+    needs: plan
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ubuntu-latest
     steps:
       - name: Install FFmpeg
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y ffmpeg
+          fi
 
       - name: Record Audio Stream
+        id: record
+        env:
+          STREAM_URL: ${{ github.event.inputs.stream_url }}
+          SEGMENT_DURATION: ${{ matrix.duration }}
+          PART_INDEX: ${{ matrix.index }}
+          PARTS: ${{ needs.plan.outputs.parts }}
         run: |
+          set -euo pipefail
           DATE=$(date +'%Y-%m-%d_%H-%M')
-          ffmpeg -i "${{ github.event.inputs.stream_url }}" -t "${{ github.event.inputs.duration }}" -c:a flac -ar 48000 "recording_${DATE}.flac"
-          echo "FILE=recording_${DATE}.flac" >> $GITHUB_ENV
-
-      - name: Upload Recording
-        uses: actions/upload-artifact@v4
-        with:
-          name: radio-recording-${{ github.run_number }}
-          path: "*.flac"
-          retention-days: 14
+          if [ "$PARTS" = "1" ]; then
+            NAME="recording_${DATE}.mp3"
+            ART="radio-recording-${{ github.run_number }}"
+          else
+            NAME="recording_${DATE}_part${PART_INDEX}-of-${PARTS}.mp3"
+            ART="radio-recording-${{ github.run_number }}-part${PART_INDEX}"
+          fi
+          echo "file=$NAME" >> "$GITHUB_OUTPUT"
+          echo "artifact=$ART" >> "$GITHUB_OUTPUT"
+          echo "Recording part ${PART_INDEX}/${PARTS} for ${SEGMENT_DURATION} -> ${NAME}"
+          ffmpeg -nostdin -y -i "$STREAM_URL" -t "$SEGMENT_DURATION" -c:a libmp3lame -b:a 128k "$NAME"
+          ls -l "$NAME"
 
       - name: Publish Release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          FILE: ${{ steps.record.outputs.file }}
+          TAG: rec-${{ github.run_number }}
         run: |
-          TAG="rec-${{ github.run_number }}"
-          gh release create "$TAG" "$FILE" --title "Recording $TAG" --notes "Direct link: https://github.com/${{ github.repository }}/releases/download/$TAG/$FILE" --latest
-          echo "Direct link: https://github.com/${{ github.repository }}/releases/download/$TAG/$FILE" >> $GITHUB_STEP_SUMMARY
+          set -euo pipefail
+          URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${FILE}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$FILE" --clobber
+          else
+            gh release create "$TAG" "$FILE" --title "Recording $TAG" --notes "Direct link: $URL" --latest
+          fi
+          echo "Direct link: $URL" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Recording
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.record.outputs.artifact }}
+          path: ${{ steps.record.outputs.file }}
+          retention-days: 14
