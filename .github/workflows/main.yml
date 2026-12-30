@@ -124,10 +124,18 @@ jobs:
           echo "file=$NAME" >> "$GITHUB_OUTPUT"
           echo "artifact=$ART" >> "$GITHUB_OUTPUT"
           echo "Recording part ${PART_INDEX}/${PARTS} for ${SEGMENT_DURATION} -> ${NAME}"
-          ffmpeg -nostdin -y -i "$STREAM_URL" -t "$SEGMENT_DURATION" -c:a libmp3lame -b:a 128k "$NAME"
-          ls -l "$NAME"
+          RC=0
+          ffmpeg -nostdin -y -i "$STREAM_URL" -t "$SEGMENT_DURATION" -c:a libmp3lame -b:a 128k "$NAME" || RC=$?
+          if [ -s "$NAME" ]; then
+            ls -l "$NAME"
+          else
+            echo "No non-empty recording file was produced."
+            if [ "$RC" -eq 0 ]; then RC=1; fi
+          fi
+          exit "$RC"
 
       - name: Publish Release
+        if: always()
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -135,6 +143,10 @@ jobs:
           TAG: rec-${{ github.run_number }}
         run: |
           set -euo pipefail
+          if [ ! -s "$FILE" ]; then
+            echo "No non-empty recording file to publish; skipping release upload." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${FILE}"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$FILE" --clobber
